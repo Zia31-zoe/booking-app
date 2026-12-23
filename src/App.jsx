@@ -866,6 +866,7 @@ function Overview({ members, sessions, payments, blockedTimes, onGoSchedule, onO
                   style={{
                     top: `${top}px`,
                     height: `${height}px`,
+                   ...(s.status === "completed" ? COMPLETED_STYLE : {}),
                     ...(isAbsent ? { background: "#9ca3af", borderColor: "#6b7280", color: "#fff" } : {}),
                   }}
                   onClick={() => onOpenSession(s)}
@@ -1114,6 +1115,7 @@ function ScheduleManager({ members, sessions, onAdd, onOpenSession, presetMember
               <select value={memberId} onChange={(e) => setMemberId(e.target.value)} required>
                 <option value="">請選擇學員</option>
                 <optgroup label="學員">
+                  {members.filter((m) => m.member_type === "member" && m.total_sessions - m.used_sessions > 0).map((m) => (
                   {members.filter((m) => m.member_type === "member").map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name}(剩餘 {Math.max(m.total_sessions - m.used_sessions, 0)} 堂)
@@ -3517,7 +3519,7 @@ const WEEKDAY_LABELS = ["週日", "週一", "週二", "週三", "週四", "週�
 const CAL_START_HOUR = 8; // 行事曆顯示起始時間(系統限制 08:00 前不可排課)
 const CAL_END_HOUR = 23; // 行事曆顯示結束時間(不含,系統限制 23:00 後不可排課)
 const CAL_HOUR_HEIGHT = 56; // 每小時的像素高度
-
+const COMPLETED_STYLE = { background: "#e8ecf3", borderColor: "#8e9bb5", color: "#6b7280", opacity: 1 };
 function CalendarView({ members, sessions, blockedTimes, isStaff, currentCoachId, coaches, onOpenSession, onAddBlockedTime, onUpdateBlockedTime, onDeleteBlockedTime, searchQuery, onSearchChange }) {
   const [anchorDate, setAnchorDate] = useState(() => {
     const t = todayStr();
@@ -3721,6 +3723,7 @@ function CalendarView({ members, sessions, blockedTimes, isStaff, currentCoachId
                           style={{
                             top: `${top}px`,
                             height: `${height}px`,
+                            ...(s.status === "completed" ? COMPLETED_STYLE : {}),
                             ...(isAbsent ? { background: "#9ca3af", borderColor: "#6b7280", color: "#fff" } : {}),
                           }}
                           onClick={() => onOpenSession(s)}
