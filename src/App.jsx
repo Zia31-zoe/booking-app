@@ -758,13 +758,6 @@ function Overview({ members, sessions, payments, blockedTimes, onGoSchedule, onO
 
   // 行事曆相關常數
   const CAL_H = 56; // 每小時 px
-    const [editingBlock, setEditingBlock] = useState(null);
-  const now = new Date();
-  const nowTime = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
-  const listedBlocks = visibleBlockedTimes.filter(
-    (b) => b.weekday != null || b.block_date > today ||
-      (b.block_date === today && (b.end_time || "").slice(0, 5) > nowTime)
-  );
   const HOURS = Array.from({ length: 15 }, (_, i) => 8 + i); // 08:00–22:00 顯示刻度
 
   const timeToTop = (t) => {
@@ -3573,7 +3566,15 @@ function CalendarView({ members, sessions, blockedTimes, isStaff, currentCoachId
     return (blockedTimes || []).filter((b) => !filterCoachId || b.coach_id === filterCoachId);
   }, [blockedTimes, filterCoachId]);
 
-  CalendarView({ length: CAL_END_HOUR - CAL_START_HOUR }, (_, i) => CAL_START_HOUR + i);
+  const [editingBlock, setEditingBlock] = useState(null);
+  const now = new Date();
+  const nowTime = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  const listedBlocks = visibleBlockedTimes.filter(
+    (b) => b.weekday != null || b.block_date > today ||
+      (b.block_date === today && (b.end_time || "").slice(0, 5) > nowTime)
+  );
+
+  const hours = Array.from({ length: CAL_END_HOUR - CAL_START_HOUR }, (_, i) => CAL_START_HOUR + i);
 
   const blockTop = (startTime) => {
     const mins = timeToMinutes(startTime) - CAL_START_HOUR * 60;
@@ -5506,7 +5507,11 @@ export default function App() {
     });
   };
 
-    const updateBlockedTime = async (id, updates) => {
+  const deleteBlockedTime = async (id) => {
+    await supabase.from("blocked_times").delete().eq("id", id);
+  };
+
+  const updateBlockedTime = async (id, updates) => {
     const { data, error } = await supabase
       .from("blocked_times").update(updates).eq("id", id).select();
     if (error || !data?.length) {
