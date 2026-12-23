@@ -5049,7 +5049,18 @@ export default function App() {
       .order("full_name")
       .then(({ data }) => setCoaches(data || []));
   }, [session]);
-
+  
+    const fetchAll = async (table) => {
+      const size = 1000;
+      let rows = [];
+      for (let from = 0; ; from += size) {
+        const { data, error } = await supabase
+          .from(table).select("*").order("id").range(from, from + size - 1);
+        if (error) return { data: null, error };
+        rows = rows.concat(data);
+        if (data.length < size) return { data: rows, error: null };
+      }
+    };
   // Load + subscribe to data (RLS already scopes rows by coach)
   useEffect(() => {
     if (!session) return;
