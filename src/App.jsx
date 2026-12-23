@@ -5517,10 +5517,6 @@ export default function App() {
     return true;
   };
 
-  const updateBlockedTime = async (id, updates) => {
-    await supabase.from("blocked_times").update(updates).eq("id", id);
-  };
-
   /* ---- Mutations: Manual charges(手動調整:扣費/退費、扣除/加回堂數) ---- */
   const addManualCharge = async (memberId, payload) => {
     const member = members.find((m) => m.id === memberId);
