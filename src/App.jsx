@@ -589,13 +589,13 @@ function findScheduleConflict({ coachId, date, startTime, durationMin, sessions,
     if (s.id === excludeSessionId) return false;
     if (s.coach_id !== coachId) return false;
     if (s.session_date !== date) return false;
-    if (s.status === "completed") return false; // 已完成的課堂不視為衝突
+    if (s.status === "cancelled") return false;
     const sStart = timeToMinutes(s.start_time);
     const sEnd = sStart + Number(s.duration_min || 0);
     return rangesOverlap(newStart, newEnd, sStart, sEnd);
   });
   if (conflictSession) {
-    return `此時段與已排定的課堂重疊(${conflictSession.start_time} - ${pad2(Math.floor((timeToMinutes(conflictSession.start_time) + Number(conflictSession.duration_min || 0)) / 60))}:${pad2((timeToMinutes(conflictSession.start_time) + Number(conflictSession.duration_min || 0)) % 60)})`;
+    return `此時段與其他課堂重疊(${conflictSession.start_time} - ${pad2(Math.floor((timeToMinutes(conflictSession.start_time) + Number(conflictSession.duration_min || 0)) / 60))}:${pad2((timeToMinutes(conflictSession.start_time) + Number(conflictSession.duration_min || 0)) % 60)})`;
   }
 
   // 2. 與教練設定的不可排課時段重疊
@@ -1048,8 +1048,22 @@ function ScheduleManager({ members, sessions, onAdd, onOpenSession, presetMember
       return;
     }
 
+    // 超排提醒:剩餘堂數要扣掉「已排定但還沒上」的課(只提醒,不強制擋下)
+    if (member?.member_type === "member" && willDeduct) {
+      const remaining = Math.max(member.total_sessions - member.used_sessions, 0);
+      const booked = sessions.filter(
+        (s) => s.member_id === memberId && s.status === "scheduled" && s.deduct_session && !s.is_absent
+      ).length;
+      if (booked + toCreate.length > remaining) {
+        const ok = window.confirm(
+          `提醒:${member.name} 剩餘 ${remaining} 堂,已排定未上 ${booked} 堂,本次再排 ${toCreate.length} 堂,會超過 ${booked + toCreate.length - remaining} 堂。\n\n仍要排課嗎?`
+        );
+        if (!ok) return;
+      }
+    }
+
     setSubmitting(true);
-    await onAdd(
+    const saved = await onAdd(
       toCreate.map((d) => ({
         member_id: memberId,
         session_date: d,
@@ -1060,6 +1074,7 @@ function ScheduleManager({ members, sessions, onAdd, onOpenSession, presetMember
       }))
     );
     setSubmitting(false);
+    if (!saved) return; // 儲存失敗:保留表單內容
 
     if (conflicts.length > 0) {
       setInfo(`已成功排定 ${toCreate.length} 堂,以下 ${conflicts.length} 個日期因衝突未排入:\n${conflicts.join("\n")}`);
@@ -1611,7 +1626,7 @@ function MainTrainingEditor({ entries, onChange, memberHistory }) {
 /* ============================================================
    訓練記錄 / 課堂詳情 Modal
    ============================================================ */
-function SessionModal({ session, member, venues, sessions, onClose, onSave, onDelete }) {
+function SessionModal({ session, member, venues, sessions, blockedTimes, onClose, onSave, onDelete }) {
   // 找到同一學員的最近一次「已完成」課堂紀錄(排除當前這堂)作為上次記錄 placeholder
   const prevSession = useMemo(() => {
     if (!sessions || !member) return null;
@@ -1675,6 +1690,27 @@ function SessionModal({ session, member, venues, sessions, onClose, onSave, onDe
         return;
       }
     }
+    // 改日期/時間/時長時檢查撞課(沒改時間就不檢查,方便儲存舊紀錄;請假不檢查)
+    const timeChanged =
+      schedForm.session_date !== session.session_date ||
+      (schedForm.start_time || "").slice(0, 5) !== (session.start_time || "").slice(0, 5) ||
+      Number(schedForm.duration_min) !== Number(session.duration_min);
+    if (session.status !== "completed" && timeChanged && !form._absent) {
+      const conflict = findScheduleConflict({
+        coachId: session.coach_id,
+        date: schedForm.session_date,
+        startTime: schedForm.start_time,
+        durationMin: schedForm.duration_min,
+        sessions,
+        blockedTimes,
+        excludeSessionId: session.id,
+      });
+      if (conflict) {
+        setSchedError(conflict);
+        alert(conflict);
+        return;
+      }
+    }
     // 防呆:未到排定的開始時間前,不可標記為完成課堂(僅儲存草稿不受此限制)
     if (markCompleted && session.status !== "completed") {
       const nowCheck = new Date();
@@ -1695,7 +1731,7 @@ function SessionModal({ session, member, venues, sessions, onClose, onSave, onDe
       }
     }
     setSaving(true);
-    await onSave(session.id, {
+    const ok = await onSave(session.id, {
       ...form,
       warmup: JSON.stringify(form.warmup),
       main_training: JSON.stringify(form.main_training),
@@ -1705,7 +1741,7 @@ function SessionModal({ session, member, venues, sessions, onClose, onSave, onDe
       absent_deduct: form._absentDeduct,
     });
     setSaving(false);
-    onClose();
+    if (ok) onClose(); // 失敗時保留視窗,避免輸入內容遺失
   };
 
   const isCompleted = session.status === "completed";
@@ -3762,7 +3798,7 @@ onClick={() => setEditingBlock(b)}
           </div>
           <div className="list">
             {listedBlocks.map((b) => (
-              <BlockedTimeRow key={b.id} block={b} onUpdate={onUpdateBlockedTime} onDelete={onDeleteBlockedTime} />
+              <BlockedTimeRow key={`${b.id}-${b.label}-${b.start_time}-${b.end_time}`} block={b} onUpdate={onUpdateBlockedTime} onDelete={onDeleteBlockedTime} />
             ))}
           </div>
         </div>
@@ -5225,17 +5261,27 @@ export default function App() {
     setBlockedTimes([]);
   };
 
+  /* ---- 共用:寫入資料庫,失敗時一定提示 ---- */
+  const save = async (query, action) => {
+    const { data, error } = await query.select();
+    if (error || !data?.length) {
+      alert(`${action}失敗:${error?.message || "沒有權限,或資料已不存在"}`);
+      return false;
+    }
+    return true;
+  };
+
   /* ---- Mutations: Members ---- */
   const addMember = async (payload) => {
-    await supabase.from("members").insert(payload);
+    await save(supabase.from("members").insert(payload), "儲存學員資料");
   };
 
   const updateMember = async (memberId, updates) => {
-    await supabase.from("members").update(updates).eq("id", memberId);
+    await save(supabase.from("members").update(updates).eq("id", memberId), "儲存學員資料");
   };
 
   const deleteMember = async (memberId) => {
-    await supabase.from("members").delete().eq("id", memberId);
+    await save(supabase.from("members").delete().eq("id", memberId), "刪除");
   };
 
   const purchaseMore = async (memberId, sessionsAdded, amount = 0, newPricePerSession = null, purchaseDate = null) => {
@@ -5245,35 +5291,36 @@ export default function App() {
     const finalPrice = newPricePerSession !== null ? newPricePerSession : member.price_per_session || 0;
     // 增加總堂數,並把這次購課的單堂金額更新為學員目前的 price_per_session
     // (用於「未完成課費」等以「最新一次購課單價」計算的地方)
-    await supabase
+    await save(supabase
       .from("members")
       .update({
         total_sessions: member.total_sessions + sessionsAdded,
         price_per_session: finalPrice,
       })
-      .eq("id", memberId);
+      .eq("id", memberId), "儲存學員資料");
     // 寫入購課歷史紀錄(購課日期、堂數、單堂金額),供「基本資料」分頁的購課紀錄列表
     // 與「課費總金額」(逐筆加總 sessions_added × price_per_session)使用
-    await supabase.from("purchase_records").insert({
+    await save(supabase.from("purchase_records").insert({
       member_id: memberId,
       coach_id: member.coach_id,
       purchase_date: dateStr,
       sessions_added: sessionsAdded,
       price_per_session: finalPrice,
       amount,
-    });
+    }), "儲存購課紀錄");
     // 不再自動新增繳款(payments)紀錄,購課僅記錄堂數與單價,
     // 實際收款請改至「繳款」分頁手動新增分期/付款紀錄
   };
 
   const deletePurchaseRecord = async (id) => {
-    await supabase.from("purchase_records").delete().eq("id", id);
+    if (!window.confirm("確定刪除這筆購課紀錄?(不會自動調整堂數)")) return;
+    await save(supabase.from("purchase_records").delete().eq("id", id), "刪除");
   };
 
   /* ---- Mutations: Sessions ---- */
   const addSession = async (payloadOrList) => {
     const list = Array.isArray(payloadOrList) ? payloadOrList : [payloadOrList];
-    if (list.length === 0) return;
+    if (list.length === 0) return false;
     const rows = list.map(({ member_id, session_date, start_time, duration_min, location, deduct_session }) => {
       const member = members.find((m) => m.id === member_id);
       return {
@@ -5287,7 +5334,7 @@ export default function App() {
         deduct_session: !!deduct_session,
       };
     });
-    await supabase.from("sessions").insert(rows);
+    return save(supabase.from("sessions").insert(rows), "排課");
   };
 
   const saveSession = async (sessionId, payload) => {
@@ -5314,24 +5361,24 @@ export default function App() {
     }
     if (payload.markCompleted) update.status = "completed";
 
-    // 記錄最後一次編輯的時間與操作者(僅更新訓練紀錄/儲存草稿等「儲存」動作才記錄,不記錄完成課堂)
-    if (!payload.markCompleted || !wasCompleted) {
+    // 每次儲存(含更新已完成的紀錄)都記錄編輯時間與操作者
+    {
       update.edited_at = new Date().toISOString();
       update.edited_by = session.user.id;
       update.edited_by_name = profile?.full_name || session.user.email || "";
     }
 
-    await supabase.from("sessions").update(update).eq("id", sessionId);
+    if (!(await save(supabase.from("sessions").update(update).eq("id", sessionId), "儲存課堂"))) return false;
 
     const shouldDeduct = target && target.deduct_session;
 
     if (payload.markCompleted && !wasCompleted && shouldDeduct) {
       const member = members.find((m) => m.id === target.member_id);
       if (member) {
-        await supabase
+        await save(supabase
           .from("members")
           .update({ used_sessions: member.used_sessions + 1 })
-          .eq("id", member.id);
+          .eq("id", member.id), "儲存學員資料");
       }
     }
 
@@ -5345,10 +5392,10 @@ export default function App() {
         const member = members.find((m) => m.id === target.member_id);
         if (member) {
           const delta = willAbsentDeduct ? 1 : -1;
-          await supabase
+          await save(supabase
             .from("members")
             .update({ used_sessions: Math.max(member.used_sessions + delta, 0) })
-            .eq("id", member.id);
+            .eq("id", member.id), "儲存學員資料");
         }
       }
     }
@@ -5357,17 +5404,19 @@ export default function App() {
     if (payload.markCompleted && !wasCompleted && target?.location) {
       const venue = venues.find((v) => v.name === target.location && v.coach_id === target.coach_id);
       if (venue) {
-        await supabase
+        await save(supabase
           .from("venues")
           .update({ used_sessions: venue.used_sessions + 1 })
-          .eq("id", venue.id);
+          .eq("id", venue.id), "儲存場地");
       }
     }
+    return true;
   };
 
   const deleteSession = async (sessionId) => {
+    if (!window.confirm("確定刪除這堂課?已扣的堂數會退回,此動作無法復原。")) return;
     const target = sessions.find((s) => s.id === sessionId);
-    await supabase.from("sessions").delete().eq("id", sessionId);
+    if (!(await save(supabase.from("sessions").delete().eq("id", sessionId), "刪除課堂"))) return;
     // 已完成、或因請假扣課而已扣掉一堂的課堂,刪除時都需要把堂數退回去
     const shouldRefund =
       target &&
@@ -5376,10 +5425,10 @@ export default function App() {
     if (shouldRefund) {
       const member = members.find((m) => m.id === target.member_id);
       if (member && member.used_sessions > 0) {
-        await supabase
+        await save(supabase
           .from("members")
           .update({ used_sessions: member.used_sessions - 1 })
-          .eq("id", member.id);
+          .eq("id", member.id), "儲存學員資料");
       }
     }
 
@@ -5387,10 +5436,10 @@ export default function App() {
     if (target && target.status === "completed" && target.location) {
       const venue = venues.find((v) => v.name === target.location && v.coach_id === target.coach_id);
       if (venue && venue.used_sessions > 0) {
-        await supabase
+        await save(supabase
           .from("venues")
           .update({ used_sessions: venue.used_sessions - 1 })
-          .eq("id", venue.id);
+          .eq("id", venue.id), "儲存場地");
       }
     }
 
@@ -5400,19 +5449,20 @@ export default function App() {
   /* ---- Mutations: Payments ---- */
   const addPayment = async (memberId, payload) => {
     const member = members.find((m) => m.id === memberId);
-    await supabase.from("payments").insert({
+    await save(supabase.from("payments").insert({
       member_id: memberId,
       coach_id: member?.coach_id || session.user.id,
       ...payload,
-    });
+    }), "儲存繳款");
   };
 
   const updatePayment = async (paymentId, updates) => {
-    await supabase.from("payments").update(updates).eq("id", paymentId);
+    await save(supabase.from("payments").update(updates).eq("id", paymentId), "儲存繳款");
   };
 
   const deletePayment = async (paymentId) => {
-    await supabase.from("payments").delete().eq("id", paymentId);
+    if (!window.confirm("確定刪除這筆繳款紀錄?")) return;
+    await save(supabase.from("payments").delete().eq("id", paymentId), "刪除");
   };
 
   /* ---- Mutations: Body records ---- */
@@ -5427,31 +5477,35 @@ export default function App() {
       })
       .select()
       .single();
-    if (error) return null;
+    if (error) {
+      alert("新增紀錄失敗:" + error.message);
+      return null;
+    }
     return data;
   };
 
   const updateBodyRecord = async (recordId, updates) => {
-    await supabase.from("body_records").update(updates).eq("id", recordId);
+    await save(supabase.from("body_records").update(updates).eq("id", recordId), "儲存身體紀錄");
   };
 
   /* ---- Mutations: Venues ---- */
   const addVenue = async (payload) => {
-    await supabase.from("venues").insert({
+    await save(supabase.from("venues").insert({
       coach_id: payload.coach_id || session.user.id,
       used_sessions: 0,
       name: payload.name,
       price_per_session: payload.price_per_session,
       total_sessions: payload.total_sessions,
-    });
+    }), "儲存場地");
   };
 
   const updateVenue = async (venueId, updates) => {
-    await supabase.from("venues").update(updates).eq("id", venueId);
+    await save(supabase.from("venues").update(updates).eq("id", venueId), "儲存場地");
   };
 
   const deleteVenue = async (venueId) => {
-    await supabase.from("venues").delete().eq("id", venueId);
+    if (!window.confirm("確定刪除這個場地?")) return;
+    await save(supabase.from("venues").delete().eq("id", venueId), "刪除");
   };
 
   const purchaseVenueSessions = async (venueId, sessionsAdded, newPricePerSession = null, amount = 0, purchaseDate = null) => {
@@ -5459,43 +5513,45 @@ export default function App() {
     if (!venue) return;
     const dateStr = purchaseDate || todayStr();
     // 只增加總次數,不更動場地原本的 price_per_session
-    await supabase
+    await save(supabase
       .from("venues")
       .update({ total_sessions: venue.total_sessions + Number(sessionsAdded || 0) })
-      .eq("id", venueId);
+      .eq("id", venueId), "儲存場地");
     // 寫入場地新購歷史紀錄(新購日期、次數、單堂場地費)
-    await supabase.from("venue_purchase_records").insert({
+    await save(supabase.from("venue_purchase_records").insert({
       venue_id: venueId,
       coach_id: venue.coach_id,
       purchase_date: dateStr,
       sessions_added: Number(sessionsAdded || 0),
       price_per_session: newPricePerSession !== null ? newPricePerSession : venue.price_per_session || 0,
       amount: amount || 0,
-    });
+    }), "儲存場地新購紀錄");
   };
 
   const deleteVenuePurchaseRecord = async (id) => {
-    await supabase.from("venue_purchase_records").delete().eq("id", id);
+    if (!window.confirm("確定刪除這筆場地新購紀錄?")) return;
+    await save(supabase.from("venue_purchase_records").delete().eq("id", id), "刪除");
   };
 
   /* ---- Mutations: Misc expenses(雜項支出) ---- */
   const addMiscExpense = async (payload) => {
-    await supabase.from("misc_expenses").insert({
+    await save(supabase.from("misc_expenses").insert({
       coach_id: payload.coach_id || session.user.id,
       label: payload.label || "",
       amount: payload.amount || 0,
       expense_date: payload.expense_date || todayStr(),
       note: payload.note || "",
-    });
+    }), "儲存雜項支出");
   };
 
   const deleteMiscExpense = async (id) => {
-    await supabase.from("misc_expenses").delete().eq("id", id);
+    if (!window.confirm("確定刪除這筆雜項支出?")) return;
+    await save(supabase.from("misc_expenses").delete().eq("id", id), "刪除");
   };
 
   /* ---- Mutations: Blocked times(不可排課時段) ---- */
   const addBlockedTime = async (payload) => {
-    await supabase.from("blocked_times").insert({
+    await save(supabase.from("blocked_times").insert({
       coach_id: payload.coach_id || session.user.id,
       label: payload.label || "",
       block_date: payload.block_date || null,
@@ -5504,11 +5560,12 @@ export default function App() {
       weekday: payload.weekday === "" || payload.weekday === undefined || payload.weekday === null ? null : Number(payload.weekday),
       start_time: payload.start_time,
       end_time: payload.end_time,
-    });
+    }), "儲存不可排課時段");
   };
 
   const deleteBlockedTime = async (id) => {
-    await supabase.from("blocked_times").delete().eq("id", id);
+    if (!window.confirm("確定刪除這個不可排課時段?")) return;
+    await save(supabase.from("blocked_times").delete().eq("id", id), "刪除");
   };
 
   const updateBlockedTime = async (id, updates) => {
@@ -5525,7 +5582,7 @@ export default function App() {
   /* ---- Mutations: Manual charges(手動調整:扣費/退費、扣除/加回堂數) ---- */
   const addManualCharge = async (memberId, payload) => {
     const member = members.find((m) => m.id === memberId);
-    await supabase.from("manual_charges").insert({
+    await save(supabase.from("manual_charges").insert({
       member_id: memberId,
       coach_id: member?.coach_id || session.user.id,
       amount: payload.amount,
@@ -5533,33 +5590,34 @@ export default function App() {
       charge_date: payload.charge_date || todayStr(),
       label: payload.label || "",
       note: payload.note || "",
-    });
+    }), "儲存手動調整");
     // sessions_deducted 為正值表示扣除堂數,負值表示加回堂數,直接套用到 total_sessions(學員總購買堂數)
     // (正值時 total_sessions 減少=扣除剩餘總堂數;負值時 total_sessions 增加=加回堂數)
     // used_sessions(已用堂數)不受影響
     const sessionsDelta = Number(payload.sessions_deducted || 0);
     if (sessionsDelta !== 0 && member) {
       const newTotal = Math.max(member.total_sessions - sessionsDelta, 0);
-      await supabase
+      await save(supabase
         .from("members")
         .update({ total_sessions: newTotal })
-        .eq("id", memberId);
+        .eq("id", memberId), "儲存學員資料");
     }
   };
 
   const deleteManualCharge = async (id) => {
+    if (!window.confirm("確定刪除這筆手動調整?堂數會一併還原。")) return;
     const target = manualCharges.find((c) => c.id === id);
-    await supabase.from("manual_charges").delete().eq("id", id);
+    if (!(await save(supabase.from("manual_charges").delete().eq("id", id), "刪除手動調整"))) return;
     // 刪除手動調整紀錄時,需把該筆對 total_sessions 造成的影響還原回去
     const sessionsDelta = Number(target?.sessions_deducted || 0);
     if (sessionsDelta !== 0) {
       const member = members.find((m) => m.id === target.member_id);
       if (member) {
         const restoredTotal = Math.max(member.total_sessions + sessionsDelta, 0);
-        await supabase
+        await save(supabase
           .from("members")
           .update({ total_sessions: restoredTotal })
-          .eq("id", member.id);
+          .eq("id", member.id), "儲存學員資料");
       }
     }
   };
@@ -5567,37 +5625,39 @@ export default function App() {
   /* ---- Mutations: Period records(月經週期紀錄) ---- */
   const addPeriodRecord = async (memberId, payload) => {
     const member = members.find((m) => m.id === memberId);
-    await supabase.from("period_records").insert({
+    await save(supabase.from("period_records").insert({
       member_id: memberId,
       coach_id: member?.coach_id || session.user.id,
       period_date: payload.period_date,
       note: payload.note || "",
-    });
+    }), "儲存週期紀錄");
   };
 
   const deletePeriodRecord = async (id) => {
-    await supabase.from("period_records").delete().eq("id", id);
+    if (!window.confirm("確定刪除這筆週期紀錄?")) return;
+    await save(supabase.from("period_records").delete().eq("id", id), "刪除");
   };
 
   /* ---- Mutations: Member photos(合約照片 / Inbody・體態照,不限張數) ---- */
   const addMemberPhoto = async (memberId, payload) => {
     const member = members.find((m) => m.id === memberId);
-    await supabase.from("member_photos").insert({
+    await save(supabase.from("member_photos").insert({
       member_id: memberId,
       coach_id: member?.coach_id || session.user.id,
       photo_type: payload.photo_type,
       file_path: payload.file_path,
       photo_date: payload.photo_date || todayStr(),
       note: payload.note || "",
-    });
+    }), "儲存照片");
   };
 
   const deleteMemberPhoto = async (id) => {
-    await supabase.from("member_photos").delete().eq("id", id);
+    if (!window.confirm("確定刪除這張照片?")) return;
+    await save(supabase.from("member_photos").delete().eq("id", id), "刪除");
   };
 
   const updateMemberPhoto = async (id, updates) => {
-    await supabase.from("member_photos").update(updates).eq("id", id);
+    await save(supabase.from("member_photos").update(updates).eq("id", id), "儲存照片");
   };
 
   // Storage upload helper (used directly by FileUploadSlot via supabase client)
@@ -5684,7 +5744,7 @@ export default function App() {
   const toggleCashflowForStaff = async () => {
     const current = profile?.staff_can_view_cashflow !== false;
     const newVal = !current;
-    await supabase.from("profiles").update({ staff_can_view_cashflow: newVal }).eq("id", session.user.id);
+    if (!(await save(supabase.from("profiles").update({ staff_can_view_cashflow: newVal }).eq("id", session.user.id), "儲存設定"))) return;
     // 同步更新本地 profile state
     setProfile((p) => ({ ...p, staff_can_view_cashflow: newVal }));
   };
@@ -5884,6 +5944,7 @@ export default function App() {
           member={activeMember}
           venues={scopedVenues}
           sessions={scopedSessions}
+          blockedTimes={scopedBlockedTimes}
           onClose={() => setActiveSession(null)}
           onSave={saveSession}
           onDelete={deleteSession}
