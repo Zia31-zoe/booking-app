@@ -717,7 +717,7 @@ function Overview({ members, sessions, payments, blockedTimes, onGoSchedule, onO
   // 今天的課堂(排定中,含請假,依時間排序;請假的課堂會以灰色顯示)
   const todaySessions = useMemo(() => {
     return sessions
-      .filter((s) => s.status === "scheduled" && s.session_date === today)
+      .filter((s) => (s.status === "scheduled" || s.status === "completed") && s.session_date === today)
       .sort((a, b) => (a.start_time || "").localeCompare(b.start_time || ""));
   }, [sessions, today]);
 
