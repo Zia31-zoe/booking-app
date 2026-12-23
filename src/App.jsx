@@ -758,6 +758,13 @@ function Overview({ members, sessions, payments, blockedTimes, onGoSchedule, onO
 
   // 行事曆相關常數
   const CAL_H = 56; // 每小時 px
+    const [editingBlock, setEditingBlock] = useState(null);
+  const now = new Date();
+  const nowTime = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  const listedBlocks = visibleBlockedTimes.filter(
+    (b) => b.weekday != null || b.block_date > today ||
+      (b.block_date === today && (b.end_time || "").slice(0, 5) > nowTime)
+  );
   const HOURS = Array.from({ length: 15 }, (_, i) => 8 + i); // 08:00–22:00 顯示刻度
 
   const timeToTop = (t) => {
@@ -3566,7 +3573,7 @@ function CalendarView({ members, sessions, blockedTimes, isStaff, currentCoachId
     return (blockedTimes || []).filter((b) => !filterCoachId || b.coach_id === filterCoachId);
   }, [blockedTimes, filterCoachId]);
 
-  const hours = Array.from({ length: CAL_END_HOUR - CAL_START_HOUR }, (_, i) => CAL_START_HOUR + i);
+  CalendarView({ length: CAL_END_HOUR - CAL_START_HOUR }, (_, i) => CAL_START_HOUR + i);
 
   const blockTop = (startTime) => {
     const mins = timeToMinutes(startTime) - CAL_START_HOUR * 60;
@@ -3701,7 +3708,8 @@ function CalendarView({ members, sessions, blockedTimes, isStaff, currentCoachId
                         <div
                           key={`block-${b.id || i}`}
                           className="cal-block cal-block-unavailable"
-                          style={{ top: `${top}px`, height: `${height}px` }}
+                         style={{ top: `${top}px`, height: `${height}px`, cursor: "pointer", pointerEvents: "auto" }}
+onClick={() => setEditingBlock(b)}
                         >
                           {b.label || "不可排課"} · {(b.start_time || "").slice(0, 5)}-{(b.end_time || "").slice(0, 5)}
                         </div>
@@ -3745,18 +3753,26 @@ function CalendarView({ members, sessions, blockedTimes, isStaff, currentCoachId
         </div>
       </div>
 
-      {visibleBlockedTimes.length > 0 && (
+            {listedBlocks.length > 0 && (
         <div className="section">
           <div className="section-head">
             <Bell size={18} />
             <h2>已設定的不可排課時段</h2>
           </div>
           <div className="list">
-            {visibleBlockedTimes.map((b) => (
+            {listedBlocks.map((b) => (
               <BlockedTimeRow key={b.id} block={b} onUpdate={onUpdateBlockedTime} onDelete={onDeleteBlockedTime} />
             ))}
           </div>
         </div>
+      )}
+
+      {editingBlock && (
+        <BlockedTimeModal
+          block={editingBlock}
+          onClose={() => setEditingBlock(null)}
+          onUpdate={onUpdateBlockedTime}
+        />
       )}
     </div>
   );
@@ -3858,6 +3874,39 @@ function BlockedTimeForm({ coaches, isStaff, currentCoachId, onAdd }) {
 }
 
 /* ---------- 可編輯的不可排課時段列項 ---------- */
+function BlockedTimeModal({ block, onClose, onUpdate }) {
+  const [label, setLabel] = useState(block.label || "");
+  const [start, setStart] = useState((block.start_time || "").slice(0, 5));
+  const [end, setEnd] = useState((block.end_time || "").slice(0, 5));
+  const [saving, setSaving] = useState(false);
+
+  const save = async (e) => {
+    e.preventDefault();
+    if (end <= start) return alert("結束時間必須晚於開始時間");
+    setSaving(true);
+    const ok = await onUpdate(block.id, { label: label.trim(), start_time: start, end_time: end });
+    setSaving(false);
+    if (ok) onClose();
+  };
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h3>編輯不可排課時段</h3>
+          <button type="button" className="icon-btn" onClick={onClose}><X size={18} /></button>
+        </div>
+        <form className="form-card" onSubmit={save}>
+          {block.weekday != null && <p className="modal-sub">每週固定時段，修改會套用到每一週。</p>}
+          <label>名稱<input type="text" value={label} onChange={(e) => setLabel(e.target.value)} /></label>
+          <label>開始時間<input type="time" value={start} onChange={(e) => setStart(e.target.value)} required /></label>
+          <label>結束時間<input type="time" value={end} onChange={(e) => setEnd(e.target.value)} required /></label>
+          <button type="submit" className="btn-primary full" disabled={saving}>{saving ? "儲存中…" : "儲存"}</button>
+        </form>
+      </div>
+    </div>
+  );
+}
 function BlockedTimeRow({ block: b, onUpdate, onDelete }) {
   const [editing, setEditing] = useState(false);
   const [label, setLabel] = useState(b.label || "");
@@ -5457,8 +5506,15 @@ export default function App() {
     });
   };
 
-  const deleteBlockedTime = async (id) => {
-    await supabase.from("blocked_times").delete().eq("id", id);
+    const updateBlockedTime = async (id, updates) => {
+    const { data, error } = await supabase
+      .from("blocked_times").update(updates).eq("id", id).select();
+    if (error || !data?.length) {
+      alert("儲存失敗：" + (error?.message || "沒有權限或資料不存在"));
+      return false;
+    }
+    setBlockedTimes((prev) => prev.map((b) => (b.id === id ? data[0] : b)));
+    return true;
   };
 
   const updateBlockedTime = async (id, updates) => {
