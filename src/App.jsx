@@ -872,6 +872,7 @@ function Overview({ members, sessions, payments, blockedTimes, onGoSchedule, onO
                 >
                   <span className="ovt-block-name">
                     {member?.name || "未知"}
+                    {s.status === "completed" && "（已完成）"}
                     {isTrial && <span className="pill pill-trial" style={{fontSize:"9px",padding:"0 4px"}}>體驗</span>}
                     {isAbsent && <span className="pill" style={{fontSize:"9px",padding:"0 4px",background:"#6b7280",color:"#fff"}}>請假</span>}
                     {!s.deduct_session && <span className="pill pill-free" style={{fontSize:"9px",padding:"0 4px"}}>不扣</span>}
