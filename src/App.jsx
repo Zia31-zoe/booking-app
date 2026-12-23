@@ -1114,11 +1114,10 @@ function ScheduleManager({ members, sessions, onAdd, onOpenSession, presetMember
               學員
               <select value={memberId} onChange={(e) => setMemberId(e.target.value)} required>
                 <option value="">請選擇學員</option>
-                <optgroup label="學員">
+                                <optgroup label="學員">
                   {members.filter((m) => m.member_type === "member" && m.total_sessions - m.used_sessions > 0).map((m) => (
-                  {members.filter((m) => m.member_type === "member").map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.name}(剩餘 {Math.max(m.total_sessions - m.used_sessions, 0)} 堂)
+                      {m.name}(剩餘 {m.total_sessions - m.used_sessions} 堂)
                     </option>
                   ))}
                 </optgroup>
