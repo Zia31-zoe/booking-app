@@ -5082,7 +5082,7 @@ export default function App() {
         { data: me, error: meErr },
       ] = await Promise.all([
         supabase.from("members").select("*").order("name"),
-        supabase.from("sessions").select("*"),
+        fetchAll("sessions"),
         supabase.from("payments").select("*"),
         supabase.from("body_records").select("*"),
         supabase.from("venues").select("*").order("name"),
